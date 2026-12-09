@@ -861,6 +861,22 @@ class NvmlCudaPlatform(CudaPlatformBase):
 
     @classmethod
     @with_nvml_context
+    def process_device_memory(cls, device: torch.device | None = None) -> int | None:
+        index = torch.accelerator.current_device_index() if device is None else device.index
+        handle = pynvml.nvmlDeviceGetHandleByIndex(cls.device_id_to_physical_device_id(index))
+        try:
+            processes = pynvml.nvmlDeviceGetComputeRunningProcesses(handle)
+        except pynvml.NVMLError:
+            return None
+        pid = os.getpid()
+        for process in processes:
+            # usedGpuMemory is None where the driver does not report it
+            if process.pid == pid and process.usedGpuMemory is not None:
+                return int(process.usedGpuMemory)
+        return None
+
+    @classmethod
+    @with_nvml_context
     def get_device_uuid(cls, device_id: int = 0) -> str:
         physical_device_id = cls.device_id_to_physical_device_id(device_id)
         handle = pynvml.nvmlDeviceGetHandleByIndex(physical_device_id)

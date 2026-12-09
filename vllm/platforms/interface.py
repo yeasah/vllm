@@ -1309,6 +1309,13 @@ class Platform:
         return device_memory_info(device)[0]
 
     @classmethod
+    def process_device_memory(cls, device: torch.device | None = None) -> int | None:
+        """Bytes this process holds on device (None: the current one), all of it:
+        context, torch and allocations outside it. None if it cannot be known.
+        """
+        return None
+
+    @classmethod
     def get_punica_wrapper(cls) -> str:
         """Return the punica wrapper for current platform."""
         raise NotImplementedError

@@ -264,6 +264,34 @@ def test_measure_kv_cache_bytes():
 
 
 @requires_cuda
+def test_measure_kv_cache_bytes_charges_own_memory_under_a_hard_cap():
+    gib = 1 << 30
+    # As above: 3 GiB resident since the startup snapshot, 1 GiB committed, a
+    # 9 GiB budget. The process also held 0.5 GiB before the snapshot (its CUDA
+    # context), which only the platform's per-process count can see.
+    common = dict(
+        init_free_memory=10 * gib,
+        free_memory=6 * gib,
+        committed_bytes=1 * gib,
+        margin_floor_bytes=0,
+        margin_fraction=0.0,
+        non_torch_reserve_bytes=gib // 2,
+        requested_memory=9 * gib,
+    )
+    # Snapshot-relative only: 9 - 3 = 6 GiB.
+    assert measure_kv_cache_bytes(**common) == 6 * gib
+    # Charged with everything the process holds (3 + 0.5 + 1 committed).
+    own = 4 * gib + gib // 2
+    assert measure_kv_cache_bytes(own_bytes=own, **common) == 5 * gib + gib // 2
+    # A count below the snapshot-relative one never raises the budget.
+    assert measure_kv_cache_bytes(own_bytes=2 * gib, **common) == 6 * gib
+    # Under a hard cap the budget also keeps the room torch's cap leaves for
+    # allocations outside it.
+    assert (
+        measure_kv_cache_bytes(own_bytes=own, hard_cap=True, **common) == 5 * gib
+    )
+
+
 def test_sizing_step_measures_torch_reserve_growth():
     """A step whose large transient no longer fits the segment freed by the
     previous one (split by a buffer the step keeps) grows torch's reservation
@@ -449,6 +477,16 @@ def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch
         "reserve_mm_ipc_gpu_memory",
         lambda available, *args: available,
     )
+    # A 96 GiB budget of 120 is a hard cap: pin what it charges rather than read
+    # this machine's NVML and device size.
+    monkeypatch.setattr(
+        extensible_kv_cache.current_platform,
+        "process_device_memory",
+        lambda *args: None,
+    )
+    monkeypatch.setattr(
+        extensible_kv_cache, "kv_cache_non_torch_reserve_bytes", lambda *args: gib // 2
+    )
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(multimodal_config=None),
         parallel_config=SimpleNamespace(),
@@ -466,9 +504,10 @@ def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch
 
     num_blocks = measure()
 
-    # headroom 101 GiB, margin 0.5 * 7, non-KV use 110 - 100 - 1 = 9 GiB:
-    # min(96 - 9, 101 - 3.5) - 7 = 80 GiB.
-    assert num_blocks == 80
+    # headroom 101 GiB, non-KV use 110 - 100 - 1 = 9 GiB, transient 7 GiB; the
+    # budget also keeps the 0.5 GiB non-torch reserve:
+    # min(96 - 9 - 7 - 0.5, 101 - keep) = 79.5 GiB, so 79 blocks.
+    assert num_blocks == 79
 
     # The raw figure would have sized it to nothing.
     monkeypatch.setattr(

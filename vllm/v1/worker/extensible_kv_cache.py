@@ -664,6 +664,30 @@ def extend_kv_cache(
     )
 
 
+def cap_torch_to_budget(device: torch.device, requested_memory: int) -> None:
+    """From startup on, keep torch within a budget below the device.
+
+    A budget below the device is a hard cap on this process, and loading,
+    profiling and warmup run before the KV cache sizes itself and sets the
+    final cap: uncapped they borrowed past the budget (gemma-4-26B at 0.85 of
+    15.52 GiB reached 15.26 GiB profiling its encoder). Torch gets the budget
+    less what the process already holds outside it (its CUDA context, where the
+    platform can say) and the room kept for allocations outside torch. At the
+    cap the caching allocator releases cached segments before growing; a peak
+    that still does not fit runs out of memory rather than take memory others
+    were promised.
+    """
+    if not current_platform.is_cuda_alike():
+        return
+    total = torch.accelerator.get_memory_info(device)[1]
+    if requested_memory >= total:
+        return
+    own = current_platform.process_device_memory(device)
+    outside = own - torch.accelerator.memory_reserved(device) if own is not None else 0
+    limit = requested_memory - outside - kv_cache_non_torch_reserve_bytes(device)
+    torch.cuda.set_per_process_memory_fraction(max(limit, 0) / total, device)
+
+
 def measure_kv_cache_bytes(
     *,
     init_free_memory: int,
@@ -675,6 +699,8 @@ def measure_kv_cache_bytes(
     margin_floor_bytes: int = KV_CACHE_MARGIN_FLOOR_BYTES,
     margin_fraction: float = KV_CACHE_MARGIN_FRACTION,
     non_torch_reserve_bytes: int = KV_CACHE_NON_TORCH_RESERVE_BYTES,
+    own_bytes: int | None = None,
+    hard_cap: bool = False,
 ) -> int:
     """Bytes the KV cache may occupy given the memory measured after warmup.
 
@@ -685,15 +711,26 @@ def measure_kv_cache_bytes(
     larger of transient_peak_bytes and torch_reserve_growth_bytes is then kept
     free in full. The margin guards physical memory, so it never reduces an
     explicit budget that already leaves that much free.
+
+    `own_bytes`, everything this process holds on the device where the
+    platform can say, charges the budget with what was already in use before
+    the startup snapshot (the CUDA context and early allocations), which the
+    snapshot-relative measure cannot see. Under `hard_cap` the budget also
+    keeps `non_torch_reserve_bytes`, the room torch's cap leaves for allocations
+    outside it, so the cap and the cache agree on what the budget holds.
     """
     non_kv_used = init_free_memory - free_memory - committed_bytes
+    if own_bytes is not None:
+        non_kv_used = max(non_kv_used, own_bytes - committed_bytes)
     headroom = free_memory + committed_bytes
     # The device headroom keeps `kv_cache_keep_bytes`; an explicit budget that already leaves room keeps only the
     # transient itself, as before
     keep = kv_cache_keep_bytes(transient_peak_bytes, torch_reserve_growth_bytes, margin_floor_bytes,
                                margin_fraction, non_torch_reserve_bytes)
-    available = min(requested_memory - non_kv_used - max(transient_peak_bytes, torch_reserve_growth_bytes),
-                    headroom - keep)
+    in_budget = max(transient_peak_bytes, torch_reserve_growth_bytes)
+    if hard_cap:
+        in_budget += non_torch_reserve_bytes
+    available = min(requested_memory - non_kv_used - in_budget, headroom - keep)
     return max(available, 0)
 
 
@@ -727,7 +764,25 @@ def measure_kv_cache_blocks(
     )
     measured["margin_floor_bytes"] = kv_cache_margin_floor_bytes(device)
     measured["non_torch_reserve_bytes"] = kv_cache_non_torch_reserve_bytes(device)
-    available = measure_kv_cache_bytes(requested_memory=requested_memory, **measured)
+    # A budget below the device is a hard cap on this process: it is how GPUs
+    # are shared between engines and other users, and overstepping it must fail
+    # here rather than take memory others were promised.
+    total_memory = torch.accelerator.get_memory_info(device)[1]
+    capped = requested_memory < total_memory
+    own_bytes = current_platform.process_device_memory(device) if capped else None
+    if capped and own_bytes is None:
+        logger.warning_once(
+            "This platform cannot report the memory this process holds on the "
+            "device, so the %s GiB budget does not include what it used before "
+            "the startup snapshot (the CUDA context and early allocations).",
+            format_gib(requested_memory),
+        )
+    available = measure_kv_cache_bytes(
+        requested_memory=requested_memory,
+        own_bytes=own_bytes,
+        hard_cap=capped,
+        **measured,
+    )
     utilization = vllm_config.cache_config.gpu_memory_utilization
     # Explicit values just under 1.0 are mostly habits from estimate-based
     # sizing, which needed that headroom; this sizing measures it instead. Some
@@ -769,7 +824,21 @@ def measure_kv_cache_blocks(
         - (available - kv_cache_bytes)
         - kv_cache_non_torch_reserve_bytes(device)
     )
-    torch_memory_limit = torch.accelerator.memory_reserved(device) + max(left_free, 0)
+    reserved = torch.accelerator.memory_reserved(device)
+    torch_memory_limit = reserved + max(left_free, 0)
+    if capped:
+        # Within the budget too: what this process holds outside torch, and the
+        # cache once extended, come out of it before torch may grow.
+        # The snapshot-relative growth already includes the committed prefix
+        held = own_bytes if own_bytes is not None else init_free_memory - free_memory
+        extension = kv_cache.physical_bytes_for(num_blocks) - kv_cache.physical_bytes
+        in_budget = (
+            requested_memory
+            - held
+            - extension
+            - kv_cache_non_torch_reserve_bytes(device)
+        )
+        torch_memory_limit = min(torch_memory_limit, reserved + max(in_budget, 0))
     kv_cache.set_torch_memory_limit(torch_memory_limit)
     logger.info(
         "Memory after warmup: %s GiB free, %s GiB committed to the KV cache, "

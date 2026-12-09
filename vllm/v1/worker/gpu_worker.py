@@ -123,6 +123,7 @@ from vllm.v1.outputs import (
 )
 from vllm.v1.utils import report_usage_stats
 from vllm.v1.worker.extensible_kv_cache import (
+    cap_torch_to_budget,
     extend_kv_cache,
     kv_cache_export_handle_types,
     kv_cache_lent_for_weight_update,
@@ -617,6 +618,8 @@ class Worker(WorkerBase):
             self.requested_memory = request_memory(
                 init_snapshot, self.cache_config, external_weight_memory
             )
+            if self.cache_config.enable_extensible_kv_cache:
+                cap_torch_to_budget(self.device, self.requested_memory)
             logger.debug("worker init memory snapshot: %r", self.init_snapshot)
             logger.debug(
                 "worker requested memory: %sGiB", format_gib(self.requested_memory)
