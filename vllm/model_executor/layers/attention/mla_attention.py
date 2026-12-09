@@ -1118,10 +1118,19 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         if attn_metadata is None:
             # During the profile run try to simulate to worse case output size
             # for `self.kv_b_proj(kv_c_normed)` in `_compute_prefill_context`
-            # since this can be large
+            # since this can be large. A sparse impl without masked MHA only
+            # decompresses the selected top-k context of each sequence.
+            rows = self.chunked_prefill_workspace_size
+            if self.impl.is_sparse and not getattr(
+                self.impl, "masked_mha_available", False
+            ):
+                config = self._vllm_config
+                topk = getattr(config.model_config.hf_text_config, "index_topk", None)
+                if topk:
+                    rows = min(rows, config.scheduler_config.max_num_seqs * topk)
             _ = torch.empty(
                 (
-                    self.chunked_prefill_workspace_size,
+                    rows,
                     self.num_heads,
                     self.qk_nope_head_dim + self.v_head_dim,
                 ),
