@@ -158,7 +158,51 @@ def expandable_segments_fix_present() -> bool:
         return False
 
 
-def maybe_default_expandable_segments(tensor_parallel_size: int = 1) -> bool:
+def peer_access_absent(num_devices: int) -> bool:
+    """Whether the driver reports that no two of this node's first `num_devices`
+    visible GPUs can write to each other (peer access). False if it cannot say.
+
+    Read through NVML, which needs no CUDA context, so it is safe before a
+    worker allocates anything. Every IPC-based communicator in the TP group
+    (custom all-reduce, FlashInfer's fused all-reduce, symmetric memory) needs
+    peer access, so where none exists none of them can run.
+    """
+    if num_devices < 2:
+        return False
+    try:
+        from vllm.platforms import current_platform
+
+        if not current_platform.is_cuda():
+            return False
+        if num_devices > current_platform.device_count():
+            return False  # the group spans nodes: their links are not visible here
+        from vllm.utils.import_utils import import_pynvml
+
+        pynvml = import_pynvml()
+        pynvml.nvmlInit()
+        try:
+            handles = [
+                pynvml.nvmlDeviceGetHandleByIndex(
+                    current_platform.device_id_to_physical_device_id(i)
+                )
+                for i in range(num_devices)
+            ]
+            for a in handles:
+                for b in handles:
+                    if a is not b and pynvml.nvmlDeviceGetP2PStatus(
+                        a, b, pynvml.NVML_P2P_CAPS_INDEX_WRITE
+                    ) == pynvml.NVML_P2P_STATUS_OK:
+                        return False
+            return True
+        finally:
+            pynvml.nvmlShutdown()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def maybe_default_expandable_segments(
+    tensor_parallel_size: int = 1, devices_in_use: int | None = None
+) -> bool:
     """Turn expandable segments on when the user left them unset, torch carries the #196258 fix and there is no
     tensor parallelism; returns whether it did. Call before the process allocates, so every segment is expandable.
 
@@ -167,15 +211,18 @@ def maybe_default_expandable_segments(tensor_parallel_size: int = 1) -> bool:
     EXL3) and from 0.75 to 0.27 (Laguna-XS), memory it no longer has to keep free. An explicit
     expandable_segments setting, either way, stands.
 
-    Not under tensor parallelism: custom all-reduce registers CUDA-graph buffers with the legacy
-    cudaIpcGetMemHandle, which cannot export expandable segments' virtual-memory allocations, so graph capture
-    fails on any box with peer access ('invalid argument', csrc/custom_all_reduce.cuh), and the TP group's other
-    IPC backends are unchecked under them.
+    Not under tensor parallelism where GPUs have peer access: custom all-reduce registers CUDA-graph buffers with
+    the legacy cudaIpcGetMemHandle, which cannot export expandable segments' virtual-memory allocations, so graph
+    capture fails on any box with peer access ('invalid argument', csrc/custom_all_reduce.cuh), and the TP group's
+    other IPC backends are unchecked under them. Where the driver reports no peer access between any of the node's
+    `devices_in_use` (default: the TP size) -- most consumer cards -- none of those backends can run, and they go
+    on as without TP: 2x RTX 5060 Ti, Qwen3.6-35B-A3B 6.00bpw at TP=2 served with them, and torch's measured
+    reservation growth halved (0.30 -> 0.16 GiB a rank).
 
     Not under WSL either: WDDM's driver path fails expandable segments' memory mapping with CUDA_ERROR_NOT_READY
     ("CUDA driver error: device not ready") on some allocation patterns -- gemma-4-12B EXL3 on an RTX 3060 failed
     to load every time with them on, and loaded with them off."""
-    if tensor_parallel_size > 1:
+    if tensor_parallel_size > 1 and not peer_access_absent(devices_in_use or tensor_parallel_size):
         return False
     from vllm.platforms.interface import in_wsl
 

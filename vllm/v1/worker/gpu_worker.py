@@ -505,7 +505,11 @@ class Worker(WorkerBase):
             # Before this worker allocates anything, so every segment it makes is expandable.
             from vllm.device_allocator.alloc_conf import maybe_default_expandable_segments
 
-            if maybe_default_expandable_segments(self.parallel_config.tensor_parallel_size):
+            if maybe_default_expandable_segments(
+                self.parallel_config.tensor_parallel_size,
+                self.parallel_config.tensor_parallel_size
+                * self.parallel_config.pipeline_parallel_size,
+            ):
                 logger.info_once(
                     "Expandable segments on: torch carries the PyTorch #196258 fix. "
                     "Set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False to opt out."

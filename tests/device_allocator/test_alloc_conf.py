@@ -167,9 +167,15 @@ def test_expandable_segments_default_needs_the_fix_and_an_unset_flag(monkeypatch
     assert "max_split_size_mb:512" in written[-1], "the rest of the config survives"
 
     written.clear()
+    monkeypatch.setattr(alloc_conf, "peer_access_absent", lambda n: False)
     assert not alloc_conf.maybe_default_expandable_segments(tensor_parallel_size=2) and written == [], (
         "custom all-reduce's legacy IPC cannot export expandable segments"
     )
+    monkeypatch.setattr(alloc_conf, "peer_access_absent", lambda n: True)
+    assert alloc_conf.maybe_default_expandable_segments(tensor_parallel_size=2), (
+        "without peer access no IPC communicator can run, so TP takes them as a single GPU does"
+    )
+    written.clear()
     import vllm.platforms.interface as interface
 
     monkeypatch.setattr(interface, "in_wsl", lambda: True)
