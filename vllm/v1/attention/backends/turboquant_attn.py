@@ -281,9 +281,21 @@ class TurboQuantMetadataBuilder(AttentionMetadataBuilder[TurboQuantMetadata]):
             chunked_bytes = alloc_len * num_kv_heads * head_size * (
                 2 * 2 + 2 + 2 * model_config.dtype.itemsize
             )
+            # The merge's fp32 partials -- the running output and one slab's
+            # output widened to fp32 -- are sized by the query chunk, not the
+            # context, so they are priced at the largest chunk the scheduler
+            # can hand us. Unreserved, they were invisible to the memory
+            # profile and pushed a 32K continuation past the utilization cap.
+            partial_bytes = (
+                2
+                * scheduler_config.max_num_batched_tokens
+                * num_heads
+                * head_size
+                * torch.float32.itemsize
+            )
             # Slack covers get_simultaneous' 256-byte alignment per buffer.
             current_workspace_manager().get_simultaneous(
-                (((min(budget, chunked_bytes) + 2048,)), torch.uint8),
+                (((min(budget, chunked_bytes) + partial_bytes + 2048,)), torch.uint8),
             )
             return
 
@@ -1248,14 +1260,18 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
             (((slab, Hk, D)), qdtype),  # K for flash-attention
             (((slab, Hk, D)), qdtype),  # V for flash-attention
         ]
+        # The merge's fp32 partials, reserved beside the slab (see
+        # _reserve_workspace): the running output, merged into in place, and
+        # one partial widened to fp32 to match it.
+        shapes.append((((q_len, Hq, D)), torch.float32))
+        shapes.append((((q_len, Hq, D)), torch.float32))
         if rotate:
             # The rotation is a matmul, so it cannot write over its own input.
             shapes.append((((Hk * slab, D)), torch.float16))
         bufs = current_workspace_manager().get_simultaneous(*shapes)
-        k_dq, v_dq, k_fa, v_fa = bufs[:4]
-        k_rot = bufs[4] if rotate else None
+        k_dq, v_dq, k_fa, v_fa, acc_o, part_o = bufs[:6]
+        k_rot = bufs[6] if rotate else None
 
-        acc_o: torch.Tensor | None = None
         acc_lse: torch.Tensor | None = None
 
         for start in range(0, cached_len, slab):
@@ -1289,18 +1305,22 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
                 causal=False,
                 return_softmax_lse=True,
             )
-            if acc_o is None:
-                acc_o, acc_lse = o_i.float(), lse_i
+            if acc_lse is None:
+                acc_o.copy_(o_i)
+                acc_lse = lse_i
             else:
                 # fp32 throughout: each merge rounds to the accumulator's
-                # dtype, so a bf16 one would compound once per slab.
-                merged_o = torch.empty_like(acc_o)
+                # dtype, so a bf16 one would compound once per slab. The
+                # output merges in place -- each thread of the kernel reads
+                # and writes only its own pack -- but the LSE must not: one
+                # thread per head writes it while the others still read it.
+                part_o.copy_(o_i)
                 merged_lse = torch.empty_like(acc_lse)
                 merge_attn_states(
-                    merged_o, acc_o, acc_lse, o_i.float(), lse_i,
+                    acc_o, acc_o, acc_lse, part_o, lse_i,
                     output_lse=merged_lse,
                 )
-                acc_o, acc_lse = merged_o, merged_lse
+                acc_lse = merged_lse
 
         suffix_o, suffix_lse = self._flash_attn_varlen(
             q=query,
@@ -1314,10 +1334,10 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
             return_softmax_lse=True,
         )
         # merge_attn_states requires one dtype across output and inputs, so the
-        # final merge lands in fp32 and is cast once.
-        out = torch.empty(q_len, Hq, D, device=device, dtype=torch.float32)
-        merge_attn_states(out, acc_o, acc_lse, suffix_o.float(), suffix_lse)
-        return out.to(qdtype)
+        # final merge lands in fp32, in place, and is cast once.
+        part_o.copy_(suffix_o)
+        merge_attn_states(acc_o, acc_o, acc_lse, part_o, suffix_lse)
+        return acc_o.to(qdtype)
 
     # ------------------------------------------------------------------ #
     #  Decode: Triton TQ decode attention                                 #
