@@ -322,6 +322,7 @@ class TestTurboQuantWorkspaceReservation:
         max_model_len: int = 8192,
         dtype: torch.dtype = torch.float16,
         max_num_kv_splits: int = 4,
+        prefill_workspace_mib: int = 0,
     ):
         return SimpleNamespace(
             scheduler_config=SimpleNamespace(
@@ -339,7 +340,8 @@ class TestTurboQuantWorkspaceReservation:
                 decode_context_parallel_size=1,
             ),
             attention_config=SimpleNamespace(
-                tq_max_kv_splits_for_cuda_graph=max_num_kv_splits
+                tq_max_kv_splits_for_cuda_graph=max_num_kv_splits,
+                tq_prefill_workspace_mib=prefill_workspace_mib,
             ),
         )
 
@@ -396,6 +398,40 @@ class TestTurboQuantWorkspaceReservation:
                 ((1, 4, 8192, 128), torch.float16),
             ),
         ]
+
+    def test_slabbed_continuation_reserves_slab_and_merge_partials(self, monkeypatch):
+        """With a slab budget, the continuation reservation is one byte block: the
+        slab (capped by what the declared context needs) plus the merge's two fp32
+        partials at the largest query chunk -- unreserved, those pushed a long
+        continuation past the utilization cap."""
+        from vllm.v1.attention.backends import turboquant_attn
+
+        if not turboquant_attn._HAS_FLASH_ATTN:
+            pytest.skip("the slabbed path needs flash-attention")
+        calls = []
+
+        class FakeWorkspaceManager:
+            def get_simultaneous(self, *shapes_and_dtypes):
+                calls.append(shapes_and_dtypes)
+
+        monkeypatch.setattr(
+            turboquant_attn, "current_workspace_manager", lambda: FakeWorkspaceManager()
+        )
+        monkeypatch.setattr(
+            turboquant_attn, "is_workspace_manager_initialized", lambda: True
+        )
+        turboquant_attn.TurboQuantMetadataBuilder(
+            kv_cache_spec=self._fake_kv_cache_spec(),
+            layer_names=["layers.0.self_attn.attn"],
+            vllm_config=self._fake_vllm_config(prefill_workspace_mib=96),
+            device=torch.device("cuda"),
+        )
+        # 8192 positions x 4 KV heads x 128 x (two fp16 dequant targets, fp16
+        # rotated keys, two fp16 flash-attention copies) = 40 MiB, under the
+        # 96 MiB budget; partials: 2 x 4096 tokens x 8 heads x 128 x fp32.
+        slab = 8192 * 4 * 128 * (2 * 2 + 2 + 2 * 2)
+        partials = 2 * 4096 * 8 * 128 * 4
+        assert calls[1] == ((((slab + partials + 2048,)), torch.uint8),)
 
     def test_metadata_builder_skips_continuation_prefill_when_disabled(
         self, monkeypatch
