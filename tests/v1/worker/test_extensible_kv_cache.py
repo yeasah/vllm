@@ -292,6 +292,31 @@ def test_measure_kv_cache_bytes_charges_own_memory_under_a_hard_cap():
     )
 
 
+
+@requires_cuda
+def test_measure_kv_cache_bytes_keeps_the_margin_under_a_hard_cap():
+    """Under a hard cap torch's fragmentation has to fit inside the budget, so the
+    budget keeps the transient's margin, not the bare transient: a peak equal to
+    its reservation growth otherwise leaves the cap right above allocation."""
+    gib = 1 << 30
+    common = dict(
+        init_free_memory=10 * gib,
+        free_memory=6 * gib,
+        committed_bytes=1 * gib,
+        transient_peak_bytes=gib,
+        torch_reserve_growth_bytes=gib,
+        margin_floor_bytes=gib // 4,
+        margin_fraction=0.5,
+        non_torch_reserve_bytes=gib // 8,
+        requested_memory=9 * gib,
+    )
+    # 9 GiB budget, 3 GiB resident besides the committed prefix. Without a cap
+    # the budget keeps the 1 GiB transient: 5 GiB.
+    assert measure_kv_cache_bytes(**common) == 5 * gib
+    # Capped: the transient with its margin (1 + max(0.25, 0.5) = 1.5 GiB,
+    # above growth with headroom, 1.1) plus the non-torch reserve: 4.375 GiB.
+    assert measure_kv_cache_bytes(hard_cap=True, **common) == 4 * gib + 3 * gib // 8
+
 def test_sizing_step_measures_torch_reserve_growth():
     """A step whose large transient no longer fits the segment freed by the
     previous one (split by a buffer the step keeps) grows torch's reservation
@@ -505,9 +530,10 @@ def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch
     num_blocks = measure()
 
     # headroom 101 GiB, non-KV use 110 - 100 - 1 = 9 GiB, transient 7 GiB; the
-    # budget also keeps the 0.5 GiB non-torch reserve:
-    # min(96 - 9 - 7 - 0.5, 101 - keep) = 79.5 GiB, so 79 blocks.
-    assert num_blocks == 79
+    # budget is a hard cap, so it keeps the transient's margin (max(floor, 3.5))
+    # and the 0.5 GiB non-torch reserve:
+    # min(96 - 9 - 10.5 - 0.5, 101 - keep) = 76 GiB, so 76 blocks.
+    assert num_blocks == 76
 
     # The raw figure would have sized it to nothing.
     monkeypatch.setattr(

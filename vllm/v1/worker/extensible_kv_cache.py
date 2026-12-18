@@ -724,12 +724,16 @@ def measure_kv_cache_bytes(
         non_kv_used = max(non_kv_used, own_bytes - committed_bytes)
     headroom = free_memory + committed_bytes
     # The device headroom keeps `kv_cache_keep_bytes`; an explicit budget that already leaves room keeps only the
-    # transient itself, as before
+    # transient itself, as before. Under a hard cap torch's own fragmentation must fit inside the budget, so the
+    # budget keeps the margin too: with only the transient, a measured peak equal to its reservation growth left
+    # the cap right above allocation, and a 16K tq4 prefill on Ornith-1.5-9B overran it by 20 MiB (2026-12-17)
     keep = kv_cache_keep_bytes(transient_peak_bytes, torch_reserve_growth_bytes, margin_floor_bytes,
                                margin_fraction, non_torch_reserve_bytes)
-    in_budget = max(transient_peak_bytes, torch_reserve_growth_bytes)
     if hard_cap:
-        in_budget += non_torch_reserve_bytes
+        in_budget = kv_cache_keep_bytes(transient_peak_bytes, torch_reserve_growth_bytes, margin_floor_bytes,
+                                        margin_fraction, 0) + non_torch_reserve_bytes
+    else:
+        in_budget = max(transient_peak_bytes, torch_reserve_growth_bytes)
     available = min(requested_memory - non_kv_used - in_budget, headroom - keep)
     return max(available, 0)
 
