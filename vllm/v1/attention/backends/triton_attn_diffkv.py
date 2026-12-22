@@ -51,18 +51,8 @@ class TritonAttentionDiffKVMetadataBuilder(TritonAttentionMetadataBuilder):
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
 
-        head_size_v = TritonAttentionDiffKVBackend.head_size_v
-        head_size_v_padded = next_power_of_2(head_size_v)
-        self.softmax_segm_output = torch.empty(
-            (
-                self.softmax_segm_max.shape[0],
-                self.num_heads_q,
-                self.num_par_softmax_segments,
-                head_size_v_padded,
-            ),
-            dtype=torch.float32,
-            device=device,
-        )
+        self._segm_headdim = next_power_of_2(TritonAttentionDiffKVBackend.head_size_v)
+        self._reserve_segm()
 
 
 class TritonAttentionDiffKVBackend(TritonAttentionBackend):

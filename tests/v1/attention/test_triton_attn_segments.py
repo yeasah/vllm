@@ -26,6 +26,7 @@ def _build(
     num_speculative_tokens=None,
     parallel_drafting=False,
     kv_quant_mode=KVQuantMode.NONE,
+    ubatching=False,
 ):
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(
@@ -39,7 +40,7 @@ def _build(
             get_head_size=lambda: 128,
             rswa_window=None,
         ),
-        parallel_config=None,
+        parallel_config=SimpleNamespace(use_ubatching=True) if ubatching else None,
         scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
         speculative_config=(
             None
@@ -156,3 +157,74 @@ def test_split_k_scratch_rows_follow_speculative_config(
     assert builder.softmax_segm_output.shape == (rows, 8, 16, 128)
     assert builder.softmax_segm_max.shape == (rows, 8, 16)
     assert builder.softmax_segm_expsum.shape == (rows, 8, 16)
+
+
+@pytest.fixture
+def fresh_scratch(monkeypatch):
+    from vllm.v1.attention.backends import triton_attn
+
+    monkeypatch.setattr(triton_attn, "_SHARED_SEGM_SCRATCH", {})
+    monkeypatch.setattr(triton_attn, "_RETIRED_SEGM_SCRATCH", [])
+    monkeypatch.setattr(triton_attn, "_SEGM_SCRATCH_USED", set())
+    return triton_attn
+
+
+def _storage(t: torch.Tensor) -> int:
+    return t.untyped_storage().data_ptr()
+
+
+# Each builder used to own its scratch, so a verify-sized one per attention group:
+# 5 GiB on gemma-4-12B with a DFlash drafter, allocated after profiling.
+def test_builders_on_a_device_share_one_scratch(monkeypatch, fresh_scratch):
+    small, _ = _build(monkeypatch, TritonAttentionMetadataBuilder, (9, 0), 8, [1])
+    large, _ = _build(
+        monkeypatch,
+        TritonAttentionMetadataBuilder,
+        (9, 0),
+        1,
+        [4],
+        num_speculative_tokens=7,
+    )
+    assert _storage(small.softmax_segm_output) == _storage(large.softmax_segm_output)
+    assert _storage(small.softmax_segm_max) == _storage(large.softmax_segm_expsum)
+    (flat,) = fresh_scratch._SHARED_SEGM_SCRATCH.values()
+    assert flat.numel() == max(small._segm_numel(), large._segm_numel())
+
+
+def test_a_buffer_views_reached_is_kept_when_it_grows(monkeypatch, fresh_scratch):
+    _build(monkeypatch, TritonAttentionMetadataBuilder, (9, 0), 8, [1])
+    # build() handed out views: a graph captured from them must keep its memory
+    _build(
+        monkeypatch,
+        TritonAttentionMetadataBuilder,
+        (9, 0),
+        1,
+        [4],
+        num_speculative_tokens=7,
+    )
+    assert len(fresh_scratch._RETIRED_SEGM_SCRATCH) == 1
+
+
+def test_growth_before_any_build_frees_the_old_buffer(monkeypatch, fresh_scratch):
+    _build(monkeypatch, TritonAttentionMetadataBuilder, (9, 0), 8, [1])
+    fresh_scratch._SEGM_SCRATCH_USED.clear()  # as if no forward had run yet
+    _build(
+        monkeypatch,
+        TritonAttentionMetadataBuilder,
+        (9, 0),
+        1,
+        [4],
+        num_speculative_tokens=7,
+    )
+    assert fresh_scratch._RETIRED_SEGM_SCRATCH == []
+
+
+def test_micro_batching_keeps_a_scratch_per_builder(monkeypatch, fresh_scratch):
+    a, _ = _build(
+        monkeypatch, TritonAttentionMetadataBuilder, (9, 0), 8, [1], ubatching=True
+    )
+    b, _ = _build(
+        monkeypatch, TritonAttentionMetadataBuilder, (9, 0), 8, [1], ubatching=True
+    )
+    assert _storage(a.softmax_segm_output) != _storage(b.softmax_segm_output)
+    assert fresh_scratch._SHARED_SEGM_SCRATCH == {}

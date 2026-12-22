@@ -59,6 +59,41 @@ MIN_LAUNCH_GRID_SIZE_2D = 128  # Minimum launch grid size of 2D kernel
 NUM_PAR_SOFTMAX_SEGMENTS = 16  # Number of parallel tiled softmax segments
 
 
+#: The split-softmax scratch that every TritonAttentionMetadataBuilder on a device
+#: shares: one flat fp32 buffer per device. Each builder used to size its own, and
+#: with speculative decoding a builder's rows scale with the verify length: 512 MiB
+#: each on gemma-4-12B's one-KV-head global layers, times every attention group (ten
+#: with a DFlash drafter), all allocated after the profiling run. Attention layers
+#: run one after another on one stream and the scratch holds nothing across a call,
+#: so one buffer the size of the largest serves them all. It only grows, and
+#: builders take views on each access, so a later, larger builder never leaves an
+#: earlier one on a stale buffer.
+_SHARED_SEGM_SCRATCH: dict[torch.device, torch.Tensor] = {}
+#: Buffers a growth replaced after views of them reached a forward pass, kept
+#: alive: a CUDA graph captured from one still points at it, and freeing it would
+#: hand that memory to whatever allocates next. Growth before any build() (every
+#: builder is created in initialize_kv_cache) frees the old buffer as usual.
+_RETIRED_SEGM_SCRATCH: list[torch.Tensor] = []
+_SEGM_SCRATCH_USED: set[torch.device] = set()
+
+
+def _reserve_segm_scratch(
+    device: torch.device, numel: int, shared: bool = False
+) -> torch.Tensor:
+    """A flat fp32 scratch of at least `numel` elements: the device's shared one
+    when `shared`, else a private one."""
+    if not shared:
+        return torch.empty(numel, dtype=torch.float32, device=device)
+    device = torch.device(device)
+    current = _SHARED_SEGM_SCRATCH.get(device)
+    if current is None or current.numel() < numel:
+        if current is not None and device in _SEGM_SCRATCH_USED:
+            _RETIRED_SEGM_SCRATCH.append(current)
+        current = torch.empty(numel, dtype=torch.float32, device=device)
+        _SHARED_SEGM_SCRATCH[device] = current
+    return current
+
+
 @dataclass
 class TritonAttentionMetadata:
     # NOTE(sang): Definition of context_len, query_len, and seq_len.
@@ -188,26 +223,18 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                     self.num_par_softmax_segments // NUM_PAR_SOFTMAX_SEGMENTS,
                 ),
             )
-        self.softmax_segm_output = torch.empty(
-            (
-                max_num_tokens_3d,
-                self.num_heads_q,
-                self.num_par_softmax_segments,
-                headdim_padded,
-            ),
-            dtype=torch.float32,
-            device=device,
+        self._segm_rows = (
+            max_num_tokens_3d,
+            self.num_heads_q,
+            self.num_par_softmax_segments,
         )
-        self.softmax_segm_max = torch.empty(
-            (max_num_tokens_3d, self.num_heads_q, self.num_par_softmax_segments),
-            dtype=torch.float32,
-            device=device,
-        )
-        self.softmax_segm_expsum = torch.empty(
-            (max_num_tokens_3d, self.num_heads_q, self.num_par_softmax_segments),
-            dtype=torch.float32,
-            device=device,
-        )
+        self._segm_headdim = headdim_padded
+        # Micro-batches run attention concurrently on separate streams, so there
+        # each builder keeps its own scratch.
+        parallel_config = getattr(vllm_config, "parallel_config", None)
+        self._segm_shared = not (parallel_config and parallel_config.use_ubatching)
+        self._segm_private: torch.Tensor | None = None
+        self._reserve_segm()
         self.rswa_window = model_config.rswa_window
         # R-SWA restages prefix lengths in build(), which the no-op
         # update_draft_decode_metadata() does not refresh.
@@ -229,6 +256,44 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         # slow, so here we set it to 1.
         attn_metadata.seq_lens.fill_(1)
         return attn_metadata
+
+    def _reserve_segm(self) -> None:
+        """Reserve this builder's scratch at its current shape. A subclass that
+        changes `_segm_headdim` calls it again."""
+        if self._segm_shared:
+            _reserve_segm_scratch(self.device, self._segm_numel(), shared=True)
+        else:
+            self._segm_private = _reserve_segm_scratch(self.device, self._segm_numel())
+
+    def _segm_numel(self) -> int:
+        rows = self._segm_rows[0] * self._segm_rows[1] * self._segm_rows[2]
+        return rows * (self._segm_headdim + 2)
+
+    def _segm_views(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self._segm_shared:
+            device = torch.device(self.device)
+            _SEGM_SCRATCH_USED.add(device)
+            flat = _SHARED_SEGM_SCRATCH[device]
+        else:
+            flat = self._segm_private
+        rows = self._segm_rows[0] * self._segm_rows[1] * self._segm_rows[2]
+        n_out = rows * self._segm_headdim
+        output = flat[:n_out].view(*self._segm_rows, self._segm_headdim)
+        segm_max = flat[n_out : n_out + rows].view(self._segm_rows)
+        expsum = flat[n_out + rows : n_out + 2 * rows].view(self._segm_rows)
+        return output, segm_max, expsum
+
+    @property
+    def softmax_segm_output(self) -> torch.Tensor:
+        return self._segm_views()[0]
+
+    @property
+    def softmax_segm_max(self) -> torch.Tensor:
+        return self._segm_views()[1]
+
+    @property
+    def softmax_segm_expsum(self) -> torch.Tensor:
+        return self._segm_views()[2]
 
     def build(
         self,
