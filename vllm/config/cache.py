@@ -312,7 +312,17 @@ class CacheConfig:
     because TurboQuant cannot serve a sliding window::
 
         --kv-cache-dtype-skip-layers 0 sliding_window boundary:0
-    """
+
+    ``boundary:0`` with no layer index listed gives up protection entirely, and
+    rebalances Q and K's norm gains at load instead (``kv_qk_balance``), which on
+    Qwen3-4B measures better than either: GSM8K -1.0 against -2.1 for the stock
+    first/last two, at 32% more tokens."""
+    kv_qk_balance: bool = False
+    """Derived, not set: whether Q and K's norm gains are rebalanced at load so
+    that a packed KV cache needs no native layers
+    (``turboquant.qk_balance``). True for a packed cache whose skip layers hold
+    ``boundary:0`` and no layer index; q.k is unchanged, only how K's channels
+    sit in the cache."""
     mamba_page_size_padded: int | None = None
     """ Optional override for mamba page size; used by hybrid mamba/attention
     models to ensure exact alignment with attention page size."""
@@ -471,6 +481,8 @@ class CacheConfig:
             "swa_bounded_replay",
             # Runtime memory allocation strategy, not graph structure.
             "enable_extensible_kv_cache",
+            # Rescales two weights' values at load; the graph is the same.
+            "kv_qk_balance",
         }
 
         return get_compile_factors(self, ignored_factors)

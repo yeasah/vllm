@@ -489,6 +489,14 @@ def _pop_boundary_spec(skip_layers: list[str]) -> tuple[int | None, list[str]]:
     return n, rest
 
 
+def _wants_qk_balance(boundary_n: int | None, skip_layers: list[str]) -> bool:
+    """Whether a packed KV cache gives up protection entirely -- ``boundary:0``
+    and no layer index listed native -- and so rebalances Q/K norms instead
+    (``CacheConfig.kv_qk_balance``). Attention type names (``sliding_window``)
+    are not protection; a listed index (``0 boundary:0``) is, and keeps it off."""
+    return boundary_n == 0 and not any(s.strip().isdigit() for s in skip_layers)
+
+
 @dataclass
 class EngineArgs:
     """Arguments for vLLM engine."""
@@ -2426,6 +2434,7 @@ class EngineArgs:
             cache_config.kv_cache_dtype_skip_layers = sorted(
                 set(skip_layers) | set(boundary)
             )
+            cache_config.kv_qk_balance = _wants_qk_balance(boundary_n, skip_layers)
         elif boundary_n is not None:
             raise ValueError(
                 "'boundary:N' in --kv-cache-dtype-skip-layers selects the "

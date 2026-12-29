@@ -177,6 +177,12 @@ class BaseModelLoader(ABC):
                     finalize_layerwise_processing(model, model_config)
 
                 process_weights_after_loading(model, model_config, target_device)
+                if vllm_config.cache_config.kv_qk_balance:
+                    from vllm.model_executor.layers.quantization.turboquant.qk_balance import (  # noqa: E501
+                        balance_qk_norms,
+                    )
+
+                    balance_qk_norms(model)
                 log_online_quantization_time(vllm_config)
             except Exception:
                 # The model runner logs the backends of a loaded model. A
